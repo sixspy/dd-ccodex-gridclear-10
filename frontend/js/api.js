@@ -45,10 +45,14 @@ export function createApi(tokenRef) {
     ledger: () => request("/api/settlements/ledger"),
     postFormal: (periodId) =>
       request("/api/settlements/post_formal", { method: "POST", body: { period_id: periodId } }),
+    voidEntry: (entryId, reason) =>
+      request(`/api/settlements/${entryId}/void`, { method: "POST", body: { reason } }),
     congestion: () => request("/api/congestion/status"),
     lockCongestion: (pid, remark) =>
       request(`/api/congestion/${pid}/lock`, { method: "POST", body: { remark } }),
     imbalance: () => request("/api/imbalance/list"),
+    assessmentBase: (periodId) =>
+      request(`/api/imbalance/assessment_base/${periodId}`),
     audits: () => request("/api/audit/logs"),
     runs: () => request("/api/clearings/runs"),
   };

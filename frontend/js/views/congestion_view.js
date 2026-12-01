@@ -12,5 +12,5 @@ export const congestionView = `
       </tr>
     </tbody>
   </table>
-  <p class="hint">正式偏差考核须先完成阻塞锁定，否则整笔拒写。</p>
+  <p class="hint">正式偏差考核须先完成阻塞锁定，否则整笔拒写。结算作废联剔按「作废考核卡位」互斥，并发仅一成、落败只留争用痕。</p>
 </section>`;

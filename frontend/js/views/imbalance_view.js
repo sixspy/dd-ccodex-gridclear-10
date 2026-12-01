@@ -1,6 +1,21 @@
 export const imbalanceView = `
 <section class="view imbalance" v-if="tab===4">
-  <header class="view-head"><h2>偏差考核</h2><p class="muted">草案试算与正式罚没入账</p></header>
+  <header class="view-head"><h2>偏差考核</h2><p class="muted">草案试算与正式罚没入账 · 作废结算联剔后基数</p></header>
+
+  <div class="assess-base" v-if="currentBase">
+    <div class="kpi-card"><span class="kpi-label">有效考核基数(绿)</span>
+      <span class="kpi-value">{{ currentBase.formal_base_mwh }} MWh / {{ currentBase.formal_base_rows }} 行</span></div>
+    <div class="kpi-card void"><span class="kpi-label">作废剔除(红)</span>
+      <span class="kpi-value">{{ currentBase.voided_base_mwh }} MWh / {{ currentBase.voided_base_rows }} 行</span></div>
+    <div class="kpi-card"><span class="kpi-label">原始 formal 总量</span>
+      <span class="kpi-value">{{ currentBase.gross_formal_mwh }} MWh</span></div>
+    <div class="kpi-card"><span class="kpi-label">账册版本</span>
+      <span class="kpi-value">v{{ currentBase.ledger_version || 0 }}</span></div>
+  </div>
+  <p class="hint" v-if="currentBase && currentBase.voided_base_rows>0">
+    已作废结算不计入有效考核基数，仅列红口径，防止假绿。
+  </p>
+
   <form class="inline-form" v-if="canDispatch" @submit.prevent="assessFormal">
     <select v-model.number="imbForm.period_id"><option v-for="p in periods" :key="p.id" :value="p.id">{{p.period_code}}</option></select>
     <input v-model.number="imbForm.assessed_mwh" type="number" step="0.01" placeholder="偏差电量"/>

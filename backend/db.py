@@ -154,6 +154,10 @@ CREATE TABLE IF NOT EXISTS settlement_entries(
   amount_yuan REAL NOT NULL,
   entry_kind TEXT NOT NULL,
   snapshot_id INTEGER,
+  voided INTEGER NOT NULL DEFAULT 0,
+  voided_at TEXT,
+  voided_by TEXT,
+  void_reason TEXT,
   created_at TEXT NOT NULL,
   created_by TEXT NOT NULL,
   FOREIGN KEY(period_id) REFERENCES delivery_periods(id),
@@ -178,6 +182,32 @@ CREATE TABLE IF NOT EXISTS imbalance_assessments(
   created_at TEXT NOT NULL,
   created_by TEXT NOT NULL,
   FOREIGN KEY(period_id) REFERENCES delivery_periods(id)
+);
+
+-- gridclear-10：偏差考核正式累计账册（路径甲单写口同事务刷新）。
+-- 每时段一行，formal_base_* 只统计未作废 formal 结算，作废量单列红口径。
+CREATE TABLE IF NOT EXISTS imbalance_assessment_ledger(
+  period_id INTEGER PRIMARY KEY,
+  formal_base_mwh REAL NOT NULL DEFAULT 0,
+  formal_base_rows INTEGER NOT NULL DEFAULT 0,
+  voided_base_mwh REAL NOT NULL DEFAULT 0,
+  voided_base_rows INTEGER NOT NULL DEFAULT 0,
+  gross_formal_mwh REAL NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL DEFAULT 0,
+  refreshed_at TEXT,
+  refreshed_by TEXT,
+  FOREIGN KEY(period_id) REFERENCES delivery_periods(id)
+);
+
+-- gridclear-10：考核联剔争用痕。落败方只记痕，禁落正式累计栏。
+CREATE TABLE IF NOT EXISTS joint_filter_contention(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  lock_key TEXT NOT NULL,
+  loser TEXT NOT NULL,
+  holder TEXT NOT NULL,
+  period_id INTEGER,
+  entry_id INTEGER,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs(
@@ -385,9 +415,26 @@ def seed_gate_rows(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对已落库的现网库做幂等轻迁移（SQLite 无 IF NOT EXISTS 列语法）。"""
+    cols = {
+        r["name"]
+        for r in conn.execute("PRAGMA table_info(settlement_entries)").fetchall()
+    }
+    for column, ddl in (
+        ("voided", "ALTER TABLE settlement_entries ADD COLUMN voided INTEGER NOT NULL DEFAULT 0"),
+        ("voided_at", "ALTER TABLE settlement_entries ADD COLUMN voided_at TEXT"),
+        ("voided_by", "ALTER TABLE settlement_entries ADD COLUMN voided_by TEXT"),
+        ("void_reason", "ALTER TABLE settlement_entries ADD COLUMN void_reason TEXT"),
+    ):
+        if column not in cols:
+            conn.execute(ddl)
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         seed_users(conn)
         seed_market(conn)
         seed_participants_and_units(conn)
@@ -405,7 +452,7 @@ def dashboard_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         "clearings": conn.execute("SELECT COUNT(*) c FROM clearing_runs").fetchone()["c"],
         "snapshots": conn.execute("SELECT COUNT(*) c FROM clearing_snapshots").fetchone()["c"],
         "settlements_formal": conn.execute(
-            "SELECT COUNT(*) c FROM settlement_entries WHERE entry_kind='formal'"
+            "SELECT COUNT(*) c FROM settlement_entries WHERE entry_kind='formal' AND COALESCE(voided,0)=0"
         ).fetchone()["c"],
         "meta": PRODUCT_META,
     }
@@ -445,3 +492,118 @@ def congestion_is_locked(conn: sqlite3.Connection, period_id: int) -> bool:
         "SELECT locked FROM congestion_locks WHERE period_id=?", (period_id,)
     ).fetchone()
     return bool(row and row["locked"] == 1)
+
+
+# ---------------------------------------------------------------------------
+# gridclear-10：结算正式区与偏差考核账册联剔（路径甲·单写口）
+# ---------------------------------------------------------------------------
+
+def void_assess_slot_key(period_id: int) -> str:
+    """键位「作废考核卡位」，按时段命名空间互斥。"""
+    return f"void_assess_slot:period:{period_id}"
+
+
+def joint_filter_base(conn: sqlite3.Connection, period_id: int) -> dict[str, Any]:
+    """从结算正式区分册对读考核基数：有效 formal 与作废红口径互斥守恒。"""
+    live = conn.execute(
+        """SELECT COUNT(*) c, COALESCE(SUM(energy_mwh), 0) e
+           FROM settlement_entries
+           WHERE period_id=? AND entry_kind='formal' AND COALESCE(voided,0)=0""",
+        (period_id,),
+    ).fetchone()
+    voided = conn.execute(
+        """SELECT COUNT(*) c, COALESCE(SUM(energy_mwh), 0) e
+           FROM settlement_entries
+           WHERE period_id=? AND COALESCE(voided,0)=1""",
+        (period_id,),
+    ).fetchone()
+    gross = conn.execute(
+        """SELECT COUNT(*) c, COALESCE(SUM(energy_mwh), 0) e
+           FROM settlement_entries
+           WHERE period_id=? AND entry_kind IN ('formal','voided')""",
+        (period_id,),
+    ).fetchone()
+    return {
+        "period_id": period_id,
+        "formal_base_mwh": round(float(live["e"]), 6),
+        "formal_base_rows": int(live["c"]),
+        "voided_base_mwh": round(float(voided["e"]), 6),
+        "voided_base_rows": int(voided["c"]),
+        "gross_formal_mwh": round(float(gross["e"]), 6),
+    }
+
+
+def refresh_assessment_ledger(
+    conn: sqlite3.Connection, period_id: int, actor: str
+) -> dict[str, Any]:
+    """同事务重写偏差考核正式累计栏。调用方须在同一连接/事务内调用并最终 commit。"""
+    base = joint_filter_base(conn, period_id)
+    conn.execute(
+        """INSERT INTO imbalance_assessment_ledger(
+             period_id, formal_base_mwh, formal_base_rows, voided_base_mwh,
+             voided_base_rows, gross_formal_mwh, version, refreshed_at, refreshed_by)
+           VALUES (?,?,?,?,?,?, 1, ?, ?)
+           ON CONFLICT(period_id) DO UPDATE SET
+             formal_base_mwh=excluded.formal_base_mwh,
+             formal_base_rows=excluded.formal_base_rows,
+             voided_base_mwh=excluded.voided_base_mwh,
+             voided_base_rows=excluded.voided_base_rows,
+             gross_formal_mwh=excluded.gross_formal_mwh,
+             version=imbalance_assessment_ledger.version + 1,
+             refreshed_at=excluded.refreshed_at,
+             refreshed_by=excluded.refreshed_by""",
+        (
+            period_id,
+            base["formal_base_mwh"],
+            base["formal_base_rows"],
+            base["voided_base_mwh"],
+            base["voided_base_rows"],
+            base["gross_formal_mwh"],
+            now_iso(),
+            actor,
+        ),
+    )
+    row = conn.execute(
+        "SELECT * FROM imbalance_assessment_ledger WHERE period_id=?",
+        (period_id,),
+    ).fetchone()
+    return dict(row)
+
+
+def try_acquire_void_assess_slot(
+    conn: sqlite3.Connection, period_id: int, holder: str
+) -> bool:
+    """抢占「作废考核卡位」。INSERT 主键冲突即落败，返回 False（不阻塞等待）。"""
+    lock_key = void_assess_slot_key(period_id)
+    try:
+        conn.execute(
+            """INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds)
+               VALUES (?,?,?,?)""",
+            (lock_key, holder, now_iso(), 300),
+        )
+    except sqlite3.IntegrityError:
+        return False
+    return True
+
+
+def record_joint_filter_contention(
+    conn: sqlite3.Connection,
+    period_id: int,
+    loser: str,
+    holder: str,
+    entry_id: int | None,
+) -> None:
+    """落败方仅记考核联剔争用痕，正式累计栏禁落。"""
+    conn.execute(
+        """INSERT INTO joint_filter_contention(
+             lock_key, loser, holder, period_id, entry_id, created_at)
+           VALUES (?,?,?,?,?,?)""",
+        (
+            void_assess_slot_key(period_id),
+            loser,
+            holder,
+            period_id,
+            entry_id,
+            now_iso(),
+        ),
+    )

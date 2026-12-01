@@ -143,7 +143,12 @@ def period_dashboard(period_id: int, authorization: AuthHeader):
         ).fetchone()
         formal_sum = conn.execute(
             """SELECT COALESCE(SUM(energy_mwh),0) s FROM settlement_entries
-               WHERE period_id=? AND entry_kind='formal'""",
+               WHERE period_id=? AND entry_kind='formal' AND COALESCE(voided,0)=0""",
+            (period_id,),
+        ).fetchone()["s"]
+        voided_sum = conn.execute(
+            """SELECT COALESCE(SUM(energy_mwh),0) s FROM settlement_entries
+               WHERE period_id=? AND COALESCE(voided,0)=1""",
             (period_id,),
         ).fetchone()["s"]
     return {
@@ -152,4 +157,5 @@ def period_dashboard(period_id: int, authorization: AuthHeader):
         "congestion_locked": bool(lock and lock["locked"]),
         "latest_snapshot": dict(snap) if snap else None,
         "formal_settlement_mwh": formal_sum,
+        "voided_settlement_mwh": voided_sum,
     }

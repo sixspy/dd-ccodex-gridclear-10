@@ -122,6 +122,7 @@ createApp({
         { label: "出清量 MWh", value: snap ? snap.total_cleared_mwh : "—" },
         { label: "快照状态", value: snap ? snap.snapshot_status : "无" },
         { label: "正式结算", value: board.value.formal_settlement_mwh + " MWh" },
+        { label: "作废剔除", value: (board.value.voided_settlement_mwh || 0) + " MWh" },
         { label: "阻塞锁", value: board.value.congestion_locked ? "已锁定" : "未锁定" },
       ];
     });
@@ -159,16 +160,29 @@ createApp({
       ledger.value.filter((r) => !selectedPeriod.value || r.period_id === selectedPeriod.value)
     );
     const formalCount = computed(
-      () => filteredLedger.value.filter((r) => r.entry_kind === "formal").length
+      () => filteredLedger.value.filter((r) => r.entry_kind === "formal" && !r.voided).length
     );
     const draftCount = computed(
       () => filteredLedger.value.filter((r) => r.entry_kind === "draft").length
     );
+    const voidedCount = computed(
+      () => filteredLedger.value.filter((r) => r.entry_kind === "voided" || r.voided).length
+    );
     const totalEnergy = computed(() =>
       filteredLedger.value
-        .filter((r) => r.entry_kind === "formal")
+        .filter((r) => r.entry_kind === "formal" && !r.voided)
         .reduce((s, r) => s + Number(r.energy_mwh), 0)
         .toFixed(2)
+    );
+    const voidedEnergy = computed(() =>
+      filteredLedger.value
+        .filter((r) => r.entry_kind === "voided" || r.voided)
+        .reduce((s, r) => s + Number(r.energy_mwh), 0)
+        .toFixed(2)
+    );
+    const assessmentBaseMap = ref({});
+    const currentBase = computed(
+      () => assessmentBaseMap.value[String(selectedPeriod.value)] || null
     );
 
     function flashOk(msg) {
@@ -245,7 +259,21 @@ createApp({
       congestionRows.value = (await api.congestion()).items;
     }
     async function loadImbalance() {
-      imbalanceRows.value = (await api.imbalance()).items;
+      const data = await api.imbalance();
+      imbalanceRows.value = data.items;
+      assessmentBaseMap.value = data.assessment_base || {};
+    }
+    async function loadAssessmentBase() {
+      if (!selectedPeriod.value) return;
+      try {
+        const base = await api.assessmentBase(selectedPeriod.value);
+        assessmentBaseMap.value = {
+          ...assessmentBaseMap.value,
+          [String(selectedPeriod.value)]: base,
+        };
+      } catch (e) {
+        // 考核基数读取失败不应阻断页面，保留旧快照避免误显假绿
+      }
     }
     async function loadCalendar() {
       marketDays.value = (await api.days()).items;
@@ -319,6 +347,27 @@ createApp({
         flashErr(e);
       }
     }
+    async function doVoid(row) {
+      const reason = window.prompt(
+        `作废结算 #${row.id}（${row.unit_code} ${row.energy_mwh}MWh）联剔原因：`,
+        "结算作废，剔除考核基数"
+      );
+      if (reason === null) return;
+      try {
+        const resp = await api.voidEntry(row.id, reason || "结算作废联剔");
+        flashOk(
+          `已作废联剔，考核有效基数 ${resp.ledger.formal_base_mwh} MWh / 作废 ${resp.ledger.voided_base_mwh} MWh`
+        );
+        await Promise.all([
+          loadLedger(),
+          loadImbalance(),
+          loadAssessmentBase(),
+          loadPeriodBoard(),
+        ]);
+      } catch (e) {
+        flashErr(e);
+      }
+    }
     async function submitBid() {
       try {
         await api.post("/api/market/bids", {
@@ -349,6 +398,7 @@ createApp({
         await api.post("/api/imbalance/assess_formal", imbForm.value);
         flashOk("正式考核已入账");
         await loadImbalance();
+        await loadAssessmentBase();
       } catch (e) {
         flashErr(e);
       }
@@ -398,7 +448,11 @@ createApp({
       filteredLedger,
       formalCount,
       draftCount,
+      voidedCount,
       totalEnergy,
+      voidedEnergy,
+      assessmentBaseMap,
+      currentBase,
       congestionRows,
       imbalanceRows,
       imbForm,
@@ -419,6 +473,8 @@ createApp({
       doSealLatest,
       doPostFormal,
       doPromote,
+      doVoid,
+      loadAssessmentBase,
       submitBid,
       barWidth,
       lockRow,

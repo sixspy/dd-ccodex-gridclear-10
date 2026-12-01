@@ -7,7 +7,16 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from auth import AuthHeader, require_dispatcher
-from db import connect, now_iso, sealed_snapshot_for_period, write_audit
+from db import (
+    connect,
+    now_iso,
+    record_joint_filter_contention,
+    refresh_assessment_ledger,
+    sealed_snapshot_for_period,
+    try_acquire_void_assess_slot,
+    void_assess_slot_key,
+    write_audit,
+)
 
 router = APIRouter(tags=["settlements"])
 
@@ -25,6 +34,10 @@ class DraftIn(BaseModel):
 
 class PromoteIn(BaseModel):
     period_id: int
+
+
+class VoidIn(BaseModel):
+    reason: str = ""
 
 
 def _amount(energy: float, price: float) -> float:
@@ -173,4 +186,90 @@ def post_formal(body: FormalPostIn, authorization: AuthHeader):
         "formal_mwh_before": before["e"],
         "formal_mwh_after": after["e"],
         "snapshot_id": sealed["id"],
+    }
+
+
+@router.post("/api/settlements/{entry_id}/void")
+def void_formal_entry(entry_id: int, body: VoidIn, authorization: AuthHeader):
+    """gridclear-10 单写口（路径甲）：作废剔除与考核正式累计重写捆进同一事务。
+
+    - 先抢「作废考核卡位」，落败方仅记争用痕、整笔 409，正式累计栏禁落；
+    - 仅允许作废未作废的 formal 行；
+    - 作废标(settlement_entries) 与考核累计(imbalance_assessment_ledger) 在同一
+      数据库事务内提交，未剔除则事务失败、累计栏不得脏涨。
+    """
+    user = require_dispatcher(authorization)
+    with connect() as conn:
+        try:
+            entry = conn.execute(
+                "SELECT * FROM settlement_entries WHERE id=?", (entry_id,)
+            ).fetchone()
+            if not entry:
+                raise HTTPException(404, "结算流水不存在")
+            period_id = entry["period_id"]
+
+            # 1) 抢卡位（键位：作废考核卡位）。落败只记痕，不动正式累计。
+            if not try_acquire_void_assess_slot(conn, period_id, user):
+                holder = conn.execute(
+                    "SELECT holder FROM row_locks WHERE lock_key=?",
+                    (void_assess_slot_key(period_id),),
+                ).fetchone()
+                holder_name = holder["holder"] if holder else "unknown"
+                record_joint_filter_contention(
+                    conn, period_id, user, holder_name, entry_id
+                )
+                write_audit(
+                    conn,
+                    user,
+                    "考核联剔争用",
+                    f"period:{period_id}",
+                    {"entry_id": entry_id, "holder": holder_name},
+                )
+                conn.commit()
+                raise HTTPException(409, "作废考核卡位已被占用，联剔争用落败")
+
+            # 2) 业务校验：只作废正式行，且不可重复作废。
+            if entry["entry_kind"] != "formal" or entry["voided"] == 1:
+                raise HTTPException(409, "仅未作废的正式结算可作废联剔")
+
+            # 3) 作废剔除（结算正式区分册落作废键）。
+            cur = conn.execute(
+                """UPDATE settlement_entries
+                   SET entry_kind='voided', voided=1, voided_at=?, voided_by=?,
+                       void_reason=?
+                   WHERE id=? AND entry_kind='formal' AND COALESCE(voided,0)=0""",
+                (now_iso(), user, body.reason, entry_id),
+            )
+            # 防御：UPDATE 未命中说明已被并发剔除，整笔失败、累计不脏涨。
+            if cur.rowcount != 1:
+                raise HTTPException(409, "结算键已被剔除，联剔中止")
+
+            # 4) 同事务重写偏差考核正式累计栏（跨表联剔可断言）。
+            ledger = refresh_assessment_ledger(conn, period_id, user)
+
+            write_audit(
+                conn,
+                user,
+                "结算作废联剔",
+                f"period:{period_id}",
+                {
+                    "entry_id": entry_id,
+                    "unit_code": entry["unit_code"],
+                    "energy_mwh": entry["energy_mwh"],
+                    "reason": body.reason,
+                    "formal_base_mwh": ledger["formal_base_mwh"],
+                    "voided_base_mwh": ledger["voided_base_mwh"],
+                    "version": ledger["version"],
+                },
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    return {
+        "voided_entry_id": entry_id,
+        "period_id": period_id,
+        "entry_kind": "voided",
+        "ledger": ledger,
     }

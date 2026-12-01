@@ -594,3 +594,34 @@ select {
 .compact th {
   padding: 0.4rem 0.5rem;
 }
+/* gridclear-10 结算作废 × 偏差考核联剔 */
+.pill.voided {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.settlement-ledger tr.voided {
+  opacity: 0.62;
+  text-decoration: line-through;
+}
+
+.ledger-summary .void-energy {
+  color: var(--danger);
+}
+
+.assess-base {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.75rem;
+  margin: 0.75rem 0 1rem;
+}
+
+.assess-base .kpi-card.void .kpi-value {
+  color: var(--danger);
+}
+
+.imbalance .hint {
+  border-left: 3px solid var(--danger);
+  padding-left: 0.75rem;
+  color: var(--danger);
+}

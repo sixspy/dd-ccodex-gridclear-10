@@ -5,7 +5,13 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from auth import AuthHeader, require_dispatcher
-from db import congestion_is_locked, connect, now_iso, write_audit
+from db import (
+    congestion_is_locked,
+    connect,
+    joint_filter_base,
+    now_iso,
+    write_audit,
+)
 
 router = APIRouter(tags=["imbalance"])
 
@@ -35,7 +41,47 @@ def list_assessments(authorization: AuthHeader):
                JOIN market_days md ON md.id=dp.market_day_id
                ORDER BY ia.id DESC"""
         ).fetchall()
-    return {"items": [dict(r) for r in rows]}
+        # 联剔账册快照：偏差考核页据此区分有效绿基与作废红口径，杜绝假绿。
+        ledger_rows = conn.execute(
+            "SELECT * FROM imbalance_assessment_ledger ORDER BY period_id"
+        ).fetchall()
+        period_ids = {r["period_id"] for r in rows} | {
+            r["period_id"] for r in ledger_rows
+        }
+        base_map = {
+            str(pid): joint_filter_base(conn, pid) for pid in sorted(period_ids)
+        }
+    return {
+        "items": [dict(r) for r in rows],
+        "assessment_base": base_map,
+    }
+
+
+@router.get("/api/imbalance/assessment_base/{period_id}")
+def assessment_base(period_id: int, authorization: AuthHeader):
+    """考核基数对读：有效 formal 绿基与作废红口径互斥守恒（gridclear-10 防假绿）。"""
+    from auth import require_user
+
+    require_user(authorization)
+    with connect() as conn:
+        if not conn.execute(
+            "SELECT id FROM delivery_periods WHERE id=?", (period_id,)
+        ).fetchone():
+            raise HTTPException(404, "交割时段不存在")
+        base = joint_filter_base(conn, period_id)
+        ledger = conn.execute(
+            "SELECT version, refreshed_at, refreshed_by FROM imbalance_assessment_ledger WHERE period_id=?",
+            (period_id,),
+        ).fetchone()
+    if ledger:
+        base["ledger_version"] = ledger["version"]
+        base["refreshed_at"] = ledger["refreshed_at"]
+        base["refreshed_by"] = ledger["refreshed_by"]
+    else:
+        base["ledger_version"] = 0
+        base["refreshed_at"] = None
+        base["refreshed_by"] = None
+    return base
 
 
 @router.post("/api/imbalance/draft")
